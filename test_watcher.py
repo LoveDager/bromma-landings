@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +47,7 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["callsign"], "BRX123")
         self.assertTrue(events[0]["line"].endswith("BMA landing: BRX123, ATR 72-600, SE-MKA, Braathens/BRA"))
+        self.assertEqual(events[0]["from"], "")
         self.assertEqual(list(events[0]), w.FIELDS)
         restored = w.Detector(json.loads(json.dumps(d.state())))
         t = T0 + 400
@@ -142,7 +144,7 @@ class StorageTests(unittest.TestCase):
             with self.subTest(dry=dry), tempfile.TemporaryDirectory() as tmp:
                 watcher = w.Watcher(tmp, dry_run=dry)
                 watcher.initialize()
-                with mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
+                with mock.patch.object(w, "lookup_route", return_value={"from": "", "airline": ""}), mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
                     watcher.poll(lambda _: {"ac": [ac(1, 400)]}, T0)
                     watcher.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20)]}, T0 + 18)
                     watcher.deliver_due()
@@ -156,7 +158,7 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(len(rows), 1)
                     with open(Path(tmp, "landings.csv")) as f:
                         self.assertEqual(list(csv.DictReader(f)), rows)
-                    self.assertEqual(set(post.call_args.args[0]), {"line", "callsign", "reg", "type", "operator", "time"})
+                    self.assertEqual(set(post.call_args.args[0]), {"line", "callsign", "reg", "type", "operator", "time", "from"})
 
     def test_poll_backoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,14 +206,14 @@ class StorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             first = w.Watcher(tmp)
             first.initialize()
-            with mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)):
+            with mock.patch.object(w, "lookup_route", return_value={"from": "", "airline": ""}), mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)):
                 first.poll(lambda _: {"ac": [ac(1, 400)]}, T0)
                 first.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20)]}, T0 + 18)
                 first.deliver_due()
             first.save()
             second = w.Watcher(tmp)
             self.assertIn("4abcde", second.detector.alerted)
-            with mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
+            with mock.patch.object(w, "lookup_route", return_value={"from": "", "airline": ""}), mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
                 second.poll(lambda _: {"ac": [ac(1, 400)]}, T0 + 36)
                 second.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20)]}, T0 + 54)
                 second.deliver_due()
@@ -225,6 +227,113 @@ class StorageTests(unittest.TestCase):
                 watcher.run(duration=0.4)
                 self.assertLess(time.monotonic() - started, 5)
                 self.assertTrue(watcher.stop.is_set())
+
+
+def route_payload(dest="ESSB", municipality="Visby", name="Visby Airport", iata="VBY", airline="NyxAir"):
+    return {
+        "response": {
+            "flightroute": {
+                "airline": {"name": airline, "icao": "NYX"},
+                "origin": {
+                    "municipality": municipality,
+                    "name": name,
+                    "iata_code": iata,
+                    "icao_code": "ESSV",
+                },
+                "destination": {"icao_code": dest, "iata_code": "BMA", "municipality": "Stockholm"},
+            }
+        }
+    }
+
+
+class RouteTests(unittest.TestCase):
+    def test_nyx_origin_and_operator_in_line_and_webhook(self):
+        event = w.make_event("abc", {"callsign": "NYX805", "reg": "ES-NTA", "type": "AT45"}, T0)
+        self.assertEqual(event["operator"], "Nyxair")
+        info = w.parse_route(route_payload())
+        enriched = w.apply_route(event, info)
+        self.assertEqual(enriched["from"], "Visby (VBY)")
+        self.assertEqual(enriched["operator"], "Nyxair")
+        self.assertTrue(enriched["line"].endswith("BMA landing: NYX805 from Visby (VBY), ATR 42-500, ES-NTA, Nyxair"))
+        body = w.webhook_body(enriched)
+        self.assertEqual(body["from"], "Visby (VBY)")
+        self.assertEqual(body["operator"], "Nyxair")
+
+    def test_municipality_falls_back_to_airport_name(self):
+        info = w.parse_route(route_payload(municipality="", name="Visby Airport", iata="VBY"))
+        self.assertEqual(info["from"], "Visby Airport (VBY)")
+        info = w.parse_route(route_payload(municipality="Visby", iata=""))
+        self.assertEqual(info["from"], "Visby")
+
+    def test_wrong_destination_omits_origin(self):
+        info = w.parse_route(route_payload(dest="ESSA"))
+        self.assertEqual(info, {"from": "", "airline": ""})
+        event = w.apply_route(w.make_event("abc", {"callsign": "NYX805", "reg": "ES-NTA", "type": "AT45"}, T0), info)
+        self.assertEqual(event["from"], "")
+        self.assertNotIn(" from ", event["line"])
+
+    def test_known_operator_beats_adsbdb_airline(self):
+        event = w.make_event("abc", {"callsign": "BRX123", "reg": "SE-MKA", "type": "AT76"}, T0)
+        info = w.parse_route(route_payload(municipality="Malmö", name="Malmö Sturup Airport", iata="MMX", airline="Buffalo Express Airlines"))
+        enriched = w.apply_route(event, info)
+        self.assertEqual(enriched["operator"], "Braathens/BRA")
+        self.assertNotIn("Buffalo", enriched["line"])
+        self.assertIn("from Malmö (MMX)", enriched["line"])
+
+    def test_unknown_prefix_can_use_airline_name(self):
+        event = w.make_event("abc", {"callsign": "ZZZ99", "reg": "SE-ZZZ", "type": "AT76"}, T0)
+        self.assertEqual(event["operator"], "")
+        enriched = w.apply_route(event, {"from": "Visby (VBY)", "airline": "Example Air"})
+        self.assertEqual(enriched["operator"], "Example Air")
+
+    def test_lookup_caches_and_uses_short_timeout(self):
+        calls = []
+
+        def fetch(url, timeout=10):
+            calls.append((url, timeout))
+            return route_payload()
+
+        cache = {}
+        first = w.lookup_route("NYX805", fetch=fetch, cache=cache)
+        second = w.lookup_route("nyx805", fetch=fetch, cache=cache)
+        self.assertEqual(first["from"], "Visby (VBY)")
+        self.assertEqual(second, first)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], 5)
+        self.assertIn("/callsign/NYX805", calls[0][0])
+
+    def test_lookup_404_timeout_and_error_omit_origin(self):
+        def not_found(url, timeout=10):
+            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
+
+        def timed_out(url, timeout=10):
+            raise TimeoutError("slow")
+
+        cache = {}
+        self.assertEqual(w.lookup_route("NONE1", fetch=not_found, cache=cache)["from"], "")
+        self.assertEqual(w.lookup_route("NONE1", fetch=timed_out, cache=cache)["from"], "")
+        self.assertEqual(w.lookup_route("NONE2", fetch=timed_out, cache=cache)["from"], "")
+
+    def test_flush_enriches_landing_without_blocking_on_cached_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = w.Watcher(tmp)
+            watcher.initialize()
+            calls = []
+
+            def fetch(url, timeout=10):
+                calls.append(url)
+                return route_payload(municipality="Malmö", name="Malmö Sturup Airport", iata="MMX", airline="Buffalo Express Airlines")
+
+            with mock.patch.object(w, "get_json", side_effect=fetch), mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
+                watcher.poll(lambda _: {"ac": [ac(1, 400)]}, T0)
+                watcher.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20)]}, T0 + 18)
+                watcher.deliver_due()
+            post.assert_called_once()
+            body = post.call_args.args[0]
+            self.assertEqual(body["from"], "Malmö (MMX)")
+            self.assertEqual(body["operator"], "Braathens/BRA")
+            self.assertIn("BRX123 from Malmö (MMX)", body["line"])
+            self.assertEqual(len(calls), 1)
 
 if __name__ == "__main__":
     unittest.main()

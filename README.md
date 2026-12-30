@@ -14,13 +14,15 @@ This repository is public so the watcher can run continuously on free standard `
 
 Each ICAO type code is mapped to a plain name. The operator is derived from the callsign prefix. Barometric altitude is corrected with Bromma QNH from the ESSB METAR.
 
+When a landing is detected, the watcher looks up the callsign at [adsbdb](https://api.adsbdb.com/v0/callsign/NYX805) with a 5 second timeout. The departure airport is added only when the route destination ICAO is `ESSB`. The place name is the origin municipality, or the airport name if municipality is missing, plus the IATA code in parentheses when present. Failed, missing, or mismatched routes are omitted. Results are cached per callsign for the current run. Known operator names always win over adsbdb airline names.
+
 The chat line looks like:
 
 ```text
-14:32 BMA landing: BRX123, ATR 72-600, SE-MKA, Braathens/BRA
+15:27 BMA landing: NYX805 from Visby (VBY), ATR 42-500, ES-NTA, Nyxair
 ```
 
-The webhook body is JSON with `line`, `callsign`, `reg`, `type`, `operator`, and `time`. Requests are signed Stripe-style:
+The webhook body is JSON with `line`, `callsign`, `reg`, `type`, `operator`, `time`, and `from`. Requests are signed Stripe-style:
 
 ```text
 X-Bromma-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "{t}.{body}">
@@ -95,4 +97,5 @@ WEBHOOK_SECRET=... python3 watcher.py
 
 - Standard GitHub-hosted runners only; no paid services.
 - ADS-B coverage and the public adsb.lol API can miss an aircraft or lag. The detector is conservative: short final at speed is not treated as a landing, and Arlanda traffic is ignored.
+- Route data from adsbdb can be missing or stale. The watcher uses the origin only when the reported destination is ESSB, and otherwise posts the landing without a departure airport.
 - A landing that happens entirely inside a brief runner handoff can be missed if the successor restores state after the aircraft is already parked. The queued successor is meant to keep that gap to runner start-up time, typically well under a minute.

@@ -18,6 +18,7 @@ import time
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 import urllib.error
+import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
@@ -35,6 +36,9 @@ DEDUPE_S = 1800
 TZ = ZoneInfo("Europe/Stockholm")
 ADSB_URL = f"https://api.adsb.lol/v2/point/{LAT}/{LON}/{RADIUS_NM}"
 METAR_URL = "https://aviationweather.gov/api/data/metar?ids=ESSB&format=json"
+ADSBDB_URL = "https://api.adsbdb.com/v0/callsign/{}"
+ROUTE_TIMEOUT = 5
+DEST_ICAO = "ESSB"
 WEBHOOK_URL = "https://api2.cursor.sh/automations/webhook/37191ef0-020a-573e-8d29-291d4e8effd1"
 
 TYPES = {
@@ -111,12 +115,12 @@ OPERATORS = {
     "AUA": "Austrian Airlines", "SWR": "Swiss", "RYR": "Ryanair", "EZY": "easyJet",
     "WZZ": "Wizz Air", "SVF": "Swedish Air Force",
     "FXT": "Flexjet", "EJA": "NetJets", "NJE": "NetJets Europe", "VJT": "VistaJet",
-    "JTD": "Jettime",
+    "JTD": "Jettime", "NYX": "Nyxair",
 }
 OVERRIDES = {
     "OY-FSG": {"type": "Saab 2000", "operator": "Frost Air for Skåne Aviation"},
 }
-FIELDS = ["ts", "hhmm", "hex", "callsign", "type_plain", "reg", "operator", "line"]
+FIELDS = ["ts", "hhmm", "hex", "callsign", "from", "type_plain", "reg", "operator", "line"]
 log = logging.getLogger("bromma")
 
 
@@ -315,31 +319,115 @@ class Detector:
         return None
 
 
+def callsign_prefix(callsign):
+    if len(callsign) >= 4 and callsign[:3].isalpha() and callsign[3].isalnum() and "-" not in callsign:
+        return callsign[:3]
+    return ""
+
+
+def format_origin(origin):
+    if not isinstance(origin, dict):
+        return ""
+    place = clean(origin.get("municipality")) or clean(origin.get("name"))
+    if not place:
+        return ""
+    iata = clean(origin.get("iata_code")).upper()
+    return f"{place} ({iata})" if iata else place
+
+
+def landing_line(hhmm, callsign, origin, type_plain, reg, operator):
+    head = callsign
+    if origin:
+        head = f"{callsign} from {origin}" if callsign else f"from {origin}"
+    details = ", ".join(x for x in (head, type_plain, reg, operator) if x)
+    return f"{hhmm} BMA landing: {details}"
+
+
+def parse_route(data):
+    """Return origin label and airline name only when destination is ESSB."""
+    empty = {"from": "", "airline": ""}
+    if not isinstance(data, dict):
+        return empty
+    route = data.get("response")
+    if isinstance(route, dict):
+        route = route.get("flightroute")
+    if not isinstance(route, dict):
+        return empty
+    dest = route.get("destination") if isinstance(route.get("destination"), dict) else {}
+    if clean(dest.get("icao_code")).upper() != DEST_ICAO:
+        return empty
+    airline = route.get("airline") if isinstance(route.get("airline"), dict) else {}
+    return {
+        "from": format_origin(route.get("origin")),
+        "airline": clean(airline.get("name")),
+    }
+
+
+def lookup_route(callsign, fetch=None, cache=None):
+    """Look up a callsign route. Cached per run; failures become empty results."""
+    callsign = clean(callsign).upper()
+    if not callsign:
+        return {"from": "", "airline": ""}
+    if cache is not None and callsign in cache:
+        return cache[callsign]
+    fetch = fetch or get_json
+    url = ADSBDB_URL.format(urllib.parse.quote(callsign, safe=""))
+    try:
+        info = parse_route(fetch(url, timeout=ROUTE_TIMEOUT))
+    except Exception as e:
+        log.info("Route lookup skipped for %s: %s", callsign, type(e).__name__)
+        info = {"from": "", "airline": ""}
+    if cache is not None:
+        cache[callsign] = info
+    return info
+
+
+def apply_route(event, info):
+    event = dict(event)
+    origin = (info or {}).get("from") or ""
+    event["from"] = origin
+    prefix = callsign_prefix(event.get("callsign") or "")
+    # Known tables and registration overrides win over adsbdb airline names.
+    if not event.get("operator") and prefix not in OPERATORS:
+        airline = (info or {}).get("airline") or ""
+        if airline:
+            event["operator"] = airline
+    event["line"] = landing_line(
+        event.get("hhmm") or "",
+        event.get("callsign") or "",
+        origin,
+        event.get("type_plain") or "",
+        event.get("reg") or "",
+        event.get("operator") or "",
+    )
+    return event
+
+
 def make_event(h, tr, ts):
     callsign = tr.get("callsign") or ""
     reg = tr.get("reg") or ""
     code = tr.get("type") or ""
     type_plain = TYPES.get(code, code)
     operator = ""
-    if len(callsign) >= 4 and callsign[:3].isalpha() and callsign[3].isalnum():
-        operator = OPERATORS.get(callsign[:3], "")
-        if "-" in callsign:
-            operator = ""
+    prefix = callsign_prefix(callsign)
+    if prefix:
+        operator = OPERATORS.get(prefix, "")
     override = OVERRIDES.get(reg.upper(), {})
     type_plain = override.get("type", type_plain)
     operator = override.get("operator", operator)
     local = fmt_time(ts)
     hhmm = local.strftime("%H:%M")
-    details = ", ".join(x for x in (callsign, type_plain, reg, operator) if x)
+    origin = ""
     return {
         "ts": local.isoformat(timespec="seconds"),
         "hhmm": hhmm,
         "hex": h,
         "callsign": callsign,
+        "from": origin,
         "type_plain": type_plain,
         "reg": reg,
         "operator": operator,
-        "line": f"{hhmm} BMA landing: {details}",
+        "line": landing_line(hhmm, callsign, origin, type_plain, reg, operator),
     }
 
 
@@ -385,6 +473,7 @@ def webhook_body(event):
         "type": event["type_plain"],
         "operator": event["operator"],
         "time": event["hhmm"],
+        "from": event.get("from") or "",
     }
 
 
@@ -457,6 +546,7 @@ class Watcher:
         self.outbox = state.get("outbox", [])
         self.failures = 0
         self.last_metar = 0
+        self.route_cache = {}
 
     def save(self):
         with self.lock:
@@ -473,10 +563,15 @@ class Watcher:
                     csv.DictWriter(f, fieldnames=FIELDS).writeheader()
             self.flush_pending()
 
+    def enrich_event(self, event, fetch=None):
+        info = lookup_route(event.get("callsign") or "", fetch=fetch, cache=self.route_cache)
+        return apply_route(event, info)
+
     def flush_pending(self):
         with self.lock:
             while self.pending:
-                event = self.pending[0]
+                event = self.enrich_event(self.pending[0])
+                self.pending[0] = event
                 if self.dry_run:
                     print(json.dumps(event, ensure_ascii=False), flush=True)
                 else:
