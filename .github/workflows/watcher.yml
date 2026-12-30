@@ -65,6 +65,7 @@ jobs:
       - name: Run watcher
         env:
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          ADSBLOL_API_KEY: ${{ secrets.ADSBLOL_API_KEY }}
           WATCHER_DIR: ${{ github.workspace }}/.watcher-state
           WATCHER_DURATION_S: "21000"
           GH_TOKEN: ${{ github.token }}

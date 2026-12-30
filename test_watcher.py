@@ -72,11 +72,12 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(self.run_track([ac(4, 1400), ac(2, 800), ac(1.7, "ground", 0, 40)]), [])
 
     def test_parked_and_departing(self):
-        self.assertEqual(self.run_track([
+        events = self.run_track([
             ac(.2, "ground", 0, 0), ac(.2, "ground", 0, 0),
             ac(.1, "ground", 0, 40), ac(.4, 150, 900, 45),
             ac(1.2, 500, 1200, 120), ac(3, 1200, 1200, 150),
-        ]), [])
+        ])
+        self.assertTrue(all(e.get("event") != "landing" for e in events))
 
     def test_go_around(self):
         track = [
@@ -158,7 +159,7 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(len(rows), 1)
                     with open(Path(tmp, "landings.csv")) as f:
                         self.assertEqual(list(csv.DictReader(f)), rows)
-                    self.assertEqual(set(post.call_args.args[0]), {"line", "callsign", "reg", "type", "operator", "time", "from"})
+                    self.assertEqual(set(post.call_args.args[0]), {"line", "callsign", "reg", "type", "operator", "time", "from", "to", "event"})
 
     def test_poll_backoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,7 +223,7 @@ class StorageTests(unittest.TestCase):
     def test_duration_stops_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             watcher = w.Watcher(tmp, dry_run=True)
-            with mock.patch.object(watcher, "refresh_weather"), mock.patch.object(watcher, "poll", return_value=18):
+            with mock.patch.object(watcher, "refresh_weather"), mock.patch.object(watcher, "poll", return_value=18), mock.patch.object(watcher, "poll_wide"):
                 started = time.monotonic()
                 watcher.run(duration=0.4)
                 self.assertLess(time.monotonic() - started, 5)
@@ -267,7 +268,8 @@ class RouteTests(unittest.TestCase):
 
     def test_wrong_destination_omits_origin(self):
         info = w.parse_route(route_payload(dest="ESSA"))
-        self.assertEqual(info, {"from": "", "airline": ""})
+        self.assertEqual(info["from"], "")
+        self.assertEqual(info["to"], "")
         event = w.apply_route(w.make_event("abc", {"callsign": "NYX805", "reg": "ES-NTA", "type": "AT45"}, T0), info)
         self.assertEqual(event["from"], "")
         self.assertNotIn(" from ", event["line"])
@@ -334,6 +336,129 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(body["operator"], "Braathens/BRA")
             self.assertIn("BRX123 from Malmö (MMX)", body["line"])
             self.assertEqual(len(calls), 1)
+
+
+def at_airport(icao, alt="ground", rate=0, gs=0, **kw):
+    airport = next(a for a in w.AIRPORTS if a["icao"] == icao)
+    return ac(0, alt, rate, gs, lat=airport["lat"], lon=airport["lon"], **kw)
+
+
+class WideAndDepartureTests(unittest.TestCase):
+    def test_departure_line_and_destination_from_route(self):
+        d = w.Detector()
+        events = []
+        track = [
+            ac(.2, "ground", 0, 0, flight="BRX102", r="SE-MKB"),
+            ac(.4, 200, 900, 70, flight="BRX102", r="SE-MKB"),
+            ac(1.0, 700, 1400, 120, flight="BRX102", r="SE-MKB"),
+        ]
+        for i, a in enumerate(track):
+            t = T0 + i * 18
+            events += d.update_snapshot({"ac": [a], "now": t * 1000, "total": 1}, t)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event"], "departure")
+        route = {
+            "response": {"flightroute": {
+                "origin": {"icao_code": "ESSB", "iata_code": "BMA", "municipality": "Stockholm"},
+                "destination": {"icao_code": "ESNU", "iata_code": "UME", "municipality": "Umeå", "name": "Umeå Airport"},
+                "airline": {"name": "Buffalo Express Airlines"},
+            }}
+        }
+        enriched = w.apply_route(events[0], w.parse_route(route))
+        self.assertEqual(enriched["to"], "Umeå (UME)")
+        self.assertEqual(enriched["operator"], "Braathens/BRA")
+        self.assertTrue(enriched["line"].endswith("BMA departure: BRX102 to Umeå (UME), ATR 72-600, SE-MKB, Braathens/BRA"))
+        body = w.webhook_body(enriched)
+        self.assertEqual(body["event"], "departure")
+        self.assertEqual(body["to"], "Umeå (UME)")
+        self.assertEqual(body["from"], "Bromma (BMA)")
+
+    def test_unrouted_departure_then_landed_elsewhere(self):
+        tracker = w.AreaTracker()
+        dep = w.make_departure("abc123", {"callsign": "", "reg": "OY-ABC", "type": "CL35"}, T0)
+        tracker.watch_departure(dep)
+        cruise = at_airport("ESGG", 12000, 0, 280, hex="abc123", flight="", r="OY-ABC", t="CL35")
+        landed = at_airport("ESGG", "ground", 0, 10, hex="abc123", flight="", r="OY-ABC", t="CL35")
+        self.assertEqual(tracker.update_snapshot({"ac": [cruise], "now": (T0 + 60) * 1000}, T0 + 60), [])
+        events = tracker.update_snapshot({"ac": [landed], "now": (T0 + 120) * 1000}, T0 + 120)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event"], "arrived_elsewhere")
+        self.assertIn("OY-ABC (CL35) from BMA landed in Göteborg (GOT)", events[0]["line"])
+        self.assertEqual(w.webhook_body(events[0])["event"], "arrived_elsewhere")
+
+    def test_landing_origin_falls_back_to_tracked_takeoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = w.Watcher(tmp)
+            watcher.initialize()
+            watcher.area.takeoffs["4abcde"] = {"ts": time.time(), "icao": "ESSV", "label": "Visby (VBY)"}
+            with mock.patch.object(w, "lookup_route", return_value=w.empty_route()), mock.patch.object(w, "lookup_trace_origin", return_value="") as trace, mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
+                watcher.poll(lambda _: {"ac": [ac(1, 400, flight="", r="SE-PRI")]}, T0)
+                watcher.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20, flight="", r="SE-PRI")]}, T0 + 18)
+                watcher.deliver_due()
+            post.assert_called_once()
+            self.assertEqual(post.call_args.args[0]["from"], "Visby (VBY)")
+            self.assertIn("from Visby (VBY)", post.call_args.args[0]["line"])
+            trace.assert_not_called()
+
+    def test_trace_lookup_only_with_key_and_uses_documented_endpoint(self):
+        self.assertEqual(w.lookup_trace_origin("4abcde"), "")
+        calls = []
+
+        def fetch(url, timeout=10):
+            calls.append((url, timeout))
+            return {
+                "icao": "4abcde",
+                "timestamp": T0,
+                "trace": [
+                    [0, 57.6628, 18.3462, "ground", 0, 0, 0, 0],
+                    [30, 57.6700, 18.3500, 800, 120, 10, 0, 800],
+                ],
+            }
+
+        with mock.patch.dict(os.environ, {"ADSBLOL_API_KEY": "test-key"}, clear=False):
+            label = w.lookup_trace_origin("4abcde", fetch=fetch, now=T0 + 120)
+        self.assertEqual(label, "Visby (VBY)")
+        self.assertEqual(calls[0][0], "https://api.adsb.lol/1/trace/recent/4abcde")
+        self.assertEqual(calls[0][1], 5)
+
+    def test_adsb_requests_send_optional_api_key(self):
+        captured = {}
+
+        class Resp:
+            def read(self):
+                return b'{"ac":[]}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=10):
+            captured["headers"] = dict(req.header_items())
+            return Resp()
+
+        with mock.patch.dict(os.environ, {"ADSBLOL_API_KEY": "secret-key"}, clear=False), mock.patch.object(w.urllib.request, "urlopen", side_effect=fake_urlopen):
+            w.get_json(w.WIDE_URL)
+        headers = {k.lower(): v for k, v in captured["headers"].items()}
+        self.assertEqual(headers.get("x-api-key"), "secret-key")
+
+    def test_wide_poll_429_backs_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = w.Watcher(tmp, dry_run=True)
+            def boom(url, timeout=10):
+                raise urllib.error.HTTPError(url, 429, "slow down", hdrs={"Retry-After": "90"}, fp=None)
+            watcher.poll_wide(boom, now=T0)
+            self.assertGreaterEqual(watcher.wide_backoff_until, T0 + 90)
+            watcher.poll_wide(lambda url, timeout=10: {"ac": []}, now=T0 + 10)
+            self.assertEqual(watcher.wide_failures, 1)
+
+    def test_wide_takeoff_is_recorded(self):
+        tracker = w.AreaTracker()
+        ground = at_airport("ESSV", "ground", 0, 0, hex="abcdef", flight="SEPRI", r="SE-PRI", t="C172")
+        air = at_airport("ESSV", 900, 800, 90, hex="abcdef", flight="SEPRI", r="SE-PRI", t="C172")
+        tracker.update_snapshot({"ac": [ground]}, T0)
+        tracker.update_snapshot({"ac": [air]}, T0 + 60)
+        self.assertEqual(tracker.takeoffs["abcdef"]["icao"], "ESSV")
+        self.assertEqual(tracker.takeoffs["abcdef"]["label"], "Visby (VBY)")
 
 if __name__ == "__main__":
     unittest.main()
