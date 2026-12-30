@@ -1,0 +1,86 @@
+name: Bromma landing watcher
+
+# Cron is a safety net. GitHub often delays scheduled runs by 5-30+ minutes,
+# so a healthy job also queues its own successor. Only the default branch
+# should run the live watcher.
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: bromma-landing-watcher
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  watch:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install cache helper
+        run: npm install --no-fund --no-audit --omit=dev
+
+      - name: Restore watcher state from cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .watcher-state/state.json
+          key: bromma-watcher-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            bromma-watcher-state-
+
+      - name: Restore watcher state from artifact if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WATCHER_DIR: ${{ github.workspace }}/.watcher-state
+        run: bash scripts/restore-state-artifact.sh
+
+      - name: Require WEBHOOK_SECRET
+        env:
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+        run: |
+          if [ -z "$WEBHOOK_SECRET" ]; then
+            echo "WEBHOOK_SECRET is not set"
+            exit 1
+          fi
+
+      - name: Run watcher
+        env:
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          WATCHER_DIR: ${{ github.workspace }}/.watcher-state
+          WATCHER_DURATION_S: "21000"
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PYTHONUNBUFFERED: "1"
+        run: bash scripts/run-actions-watcher.sh
+
+      - name: Save watcher state cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .watcher-state/state.json
+          key: bromma-watcher-state-${{ github.run_id }}-${{ github.run_attempt }}-final-${{ github.run_id }}
+
+      - name: Upload watcher state artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bromma-watcher-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .watcher-state/state.json
+          if-no-files-found: ignore
+          retention-days: 14

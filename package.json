@@ -1,0 +1,9 @@
+{
+  "name": "bromma-landings",
+  "private": true,
+  "description": "GitHub Actions helper deps for persisting watcher state",
+  "type": "module",
+  "dependencies": {
+    "@actions/cache": "6.2.0"
+  }
+}

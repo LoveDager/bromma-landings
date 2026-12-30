@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.watcher-state/
+node_modules/
+package-lock.json
+watcher.log*
+dry-run.log*
+dry-run-state.json
+state.json
+state.json.tmp
+landings.jsonl
+landings.csv
+*.lock
+*.pid
+webhook_secret
+*.corrupt-*

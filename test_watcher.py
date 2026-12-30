@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+import csv
+import hashlib
+import hmac
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import watcher as w
+
+T0 = 1798624800.0
+
+def ac(distance_nm=1.0, alt=600, rate=-600, gs=110, **kw):
+    a = {
+        "hex": "4abcde", "flight": "BRX123  ", "r": "SE-MKA", "t": "AT76",
+        "alt_baro": alt, "baro_rate": rate, "gs": gs,
+        "lat": w.LAT - distance_nm * 0.573576 / 60,
+        "lon": w.LON + distance_nm * 0.819152 / (60 * 0.5098),
+        "category": "A3", "seen_pos": 0,
+    }
+    a.update(kw)
+    return a
+
+class DetectionTests(unittest.TestCase):
+    def run_track(self, track, d=None):
+        d = d or w.Detector()
+        events = []
+        for i, a in enumerate(track):
+            t = T0 + i * 18
+            events += d.update_snapshot({"ac": [a], "now": t * 1000, "total": 1}, t)
+        return events
+
+    def test_bromma_landing_and_dedupe(self):
+        track = [
+            ac(4.8, 1600), ac(3.8, 1250), ac(2.8, 900),
+            ac(1.8, 550), ac(0.8, 250), ac(0.1, "ground", 0, 60),
+            ac(0.2, "ground", 0, 10),
+            ac(1.0, 400, -400), ac(0.1, "ground", 0, 20),
+        ]
+        d = w.Detector()
+        events = self.run_track(track, d)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["callsign"], "BRX123")
+        self.assertTrue(events[0]["line"].endswith("BMA landing: BRX123, ATR 72-600, SE-MKA, Braathens/BRA"))
+        self.assertEqual(list(events[0]), w.FIELDS)
+        restored = w.Detector(json.loads(json.dumps(d.state())))
+        t = T0 + 400
+        self.assertIsNone(restored.update(ac(1, 400), t))
+        self.assertIsNone(restored.update(ac(.1, "ground", 0, 10), t + 18))
+
+    def test_landing_after_dedupe_window(self):
+        d = w.Detector()
+        self.assertEqual(len(self.run_track([ac(1, 400), ac(.1, "ground", 0, 20)], d)), 1)
+        t = T0 + 2000
+        self.assertIsNone(d.update(ac(1, 400), t))
+        self.assertIsNotNone(d.update(ac(.1, "ground", 0, 20), t + 18))
+
+    def test_arlanda_arrival(self):
+        arlanda = [
+            ac(4, 4500, -1000, 220), ac(2, 3500, -900, 210),
+            ac(1, 2500, -800, 200), ac(4, 1800, -800, 190),
+            ac(8, 1000, -800, 150),
+            ac(0, "ground", 0, 30, lat=59.6519, lon=17.9186),
+        ]
+        self.assertEqual(self.run_track(arlanda), [])
+        self.assertEqual(self.run_track([ac(4, 1400), ac(2, 800), ac(1.7, "ground", 0, 40)]), [])
+
+    def test_parked_and_departing(self):
+        self.assertEqual(self.run_track([
+            ac(.2, "ground", 0, 0), ac(.2, "ground", 0, 0),
+            ac(.1, "ground", 0, 40), ac(.4, 150, 900, 45),
+            ac(1.2, 500, 1200, 120), ac(3, 1200, 1200, 150),
+        ]), [])
+
+    def test_go_around(self):
+        track = [
+            ac(4, 1400), ac(3, 1050), ac(2, 700), ac(1, 350),
+            ac(.1, 300, 1000, 120), ac(-1, 700, 1200, 140),
+        ]
+        d = w.Detector()
+        self.assertEqual(self.run_track(track, d), [])
+        self.assertNotIn("approach", d.tracks["4abcde"])
+        self.assertIsNone(d.update(ac(.1, "ground", 0, 10), T0 + 120))
+        track2 = [ac(.8, 300), ac(.1, "ground", 0, 30)]
+        self.assertEqual(len(self.run_track(track + track2, w.Detector())), 1)
+
+    def test_low_altitude_fallback_and_helicopter(self):
+        self.assertEqual(len(self.run_track([
+            ac(2, 700), ac(.8, 300), ac(.1, 80, 0, 35), ac(.1, "ground", 0, 0)
+        ])), 1)
+        heli = dict(t="EC35", category="A7", flight="ABC123", r="SE-JAA")
+        self.assertEqual(len(self.run_track([
+            ac(1, 600, -300, 65, **heli), ac(.2, 350, -200, 30, **heli),
+            ac(.1, 100, -100, 5, **heli),
+        ])), 1)
+
+    def test_short_final_not_landing(self):
+        self.assertEqual(self.run_track([ac(2, 650), ac(.7, 250, -650, 105), ac(.4, 150, -600, 100)]), [])
+
+    def test_vehicles_and_unidentified(self):
+        self.assertEqual(self.run_track([
+            ac(.2, "ground", 0, 10, category="C2"),
+            ac(.1, "ground", 0, 0, category="C2"),
+        ]), [])
+        self.assertEqual(self.run_track([
+            ac(1, 400, category="C1"), ac(.1, "ground", 0, 0, category="C1")
+        ]), [])
+        self.assertEqual(self.run_track([
+            ac(1, 400, flight="", r=""), ac(.1, "ground", 0, 0, flight="", r="")
+        ]), [])
+
+    def test_override_and_missing_fields(self):
+        kw = dict(r="OY-FSG", t="F2TH", flight="TEST1")
+        e = self.run_track([ac(1, 400, **kw), ac(.1, "ground", 0, 20, **kw)])[0]
+        self.assertEqual(e["type_plain"], "Saab 2000")
+        self.assertEqual(e["operator"], "Frost Air for Skåne Aviation")
+        e = w.make_event("abc", {"reg": "SE-ABC", "type": "ZZZZ"}, T0)
+        self.assertTrue(e["line"].endswith("BMA landing: ZZZZ, SE-ABC"))
+        self.assertNotIn("None", e["line"])
+        self.assertEqual(w.fmt_time(T0).utcoffset().total_seconds(), 3600)
+
+    def test_expiry_and_stale(self):
+        d = w.Detector()
+        d.update(ac(1, 400), T0)
+        self.assertIsNone(d.update(ac(.1, "ground", 0, 10), T0 + 301))
+        d = w.Detector()
+        self.assertEqual(d.update_snapshot({"ac": [ac(1, 400, seen_pos=100)]}, T0), [])
+
+    def test_pressure_correction(self):
+        d = w.Detector()
+        d.qnh = 996
+        events = self.run_track([ac(1, 850), ac(.1, 600, 0, 30)], d)
+        self.assertEqual(len(events), 1)
+
+class StorageTests(unittest.TestCase):
+    def test_live_storage_and_dry_run(self):
+        for dry in (False, True):
+            with self.subTest(dry=dry), tempfile.TemporaryDirectory() as tmp:
+                watcher = w.Watcher(tmp, dry_run=dry)
+                watcher.initialize()
+                with mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
+                    watcher.poll(lambda _: {"ac": [ac(1, 400)]}, T0)
+                    watcher.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20)]}, T0 + 18)
+                    watcher.deliver_due()
+                if dry:
+                    post.assert_not_called()
+                    self.assertFalse(Path(tmp, "landings.jsonl").exists())
+                    self.assertFalse(Path(tmp, "landings.csv").exists())
+                else:
+                    post.assert_called_once()
+                    rows = [json.loads(x) for x in Path(tmp, "landings.jsonl").read_text().splitlines()]
+                    self.assertEqual(len(rows), 1)
+                    with open(Path(tmp, "landings.csv")) as f:
+                        self.assertEqual(list(csv.DictReader(f)), rows)
+                    self.assertEqual(set(post.call_args.args[0]), {"line", "callsign", "reg", "type", "operator", "time"})
+
+    def test_poll_backoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = w.Watcher(tmp, dry_run=True)
+            def fail(_):
+                raise TimeoutError("test timeout")
+            self.assertEqual(watcher.poll(fail), 20)
+            self.assertEqual(watcher.poll(fail), 40)
+            self.assertEqual(watcher.poll(lambda _: {"ac": []}), 18)
+
+    def test_webhook_retries_mocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = w.Watcher(tmp)
+            watcher.initialize()
+            watcher.outbox.append({"event": w.make_event("a", {"reg": "SE-ABC"}, T0), "attempts": 0, "next": 0})
+            with mock.patch.object(w, "post_webhook", return_value=(False, 503, 0)) as post:
+                for _ in range(6):
+                    if watcher.outbox:
+                        watcher.outbox[0]["next"] = 0
+                    watcher.deliver_due()
+                self.assertEqual(post.call_count, 4)
+                self.assertEqual(watcher.outbox, [])
+
+    def test_signature_mocked(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.status = 200
+        opener = mock.Mock()
+        opener.open.return_value = response
+        with mock.patch.dict(os.environ, {"WEBHOOK_SECRET": "dummy"}, clear=False), mock.patch.object(w.time, "time", return_value=12345):
+            self.assertTrue(w.post_webhook({"test": True}, opener=opener)[0])
+        req = opener.open.call_args.args[0]
+        expected = hmac.new(b"dummy", b"12345." + req.data, hashlib.sha256).hexdigest()
+        self.assertEqual(req.get_header("X-bromma-signature"), "t=12345,v1=" + expected)
+
+    def test_webhook_secret_required_and_utf8_bytes(self):
+        with mock.patch.dict(os.environ, {"WEBHOOK_SECRET": ""}, clear=False):
+            os.environ.pop("WEBHOOK_SECRET", None)
+            with self.assertRaises(RuntimeError):
+                w.webhook_key()
+        secret = "nøgle-with-bytes"
+        with mock.patch.dict(os.environ, {"WEBHOOK_SECRET": secret}, clear=False):
+            self.assertEqual(w.webhook_key(), secret.encode("utf-8"))
+
+    def test_state_roundtrip_across_watcher_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = w.Watcher(tmp)
+            first.initialize()
+            with mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)):
+                first.poll(lambda _: {"ac": [ac(1, 400)]}, T0)
+                first.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20)]}, T0 + 18)
+                first.deliver_due()
+            first.save()
+            second = w.Watcher(tmp)
+            self.assertIn("4abcde", second.detector.alerted)
+            with mock.patch.object(w, "post_webhook", return_value=(True, 200, 0)) as post:
+                second.poll(lambda _: {"ac": [ac(1, 400)]}, T0 + 36)
+                second.poll(lambda _: {"ac": [ac(.1, "ground", 0, 20)]}, T0 + 54)
+                second.deliver_due()
+                post.assert_not_called()
+
+    def test_duration_stops_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = w.Watcher(tmp, dry_run=True)
+            with mock.patch.object(watcher, "refresh_weather"), mock.patch.object(watcher, "poll", return_value=18):
+                started = time.monotonic()
+                watcher.run(duration=0.4)
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertTrue(watcher.stop.is_set())
+
+if __name__ == "__main__":
+    unittest.main()
