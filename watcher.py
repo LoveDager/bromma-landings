@@ -88,8 +88,13 @@ TYPES = {
     "DH8C": "Dash 8-300", "DH8D": "Dash 8-400", "DHC6": "Twin Otter",
     "C172": "Cessna 172", "C152": "Cessna 152", "C182": "Cessna 182",
     "C208": "Cessna Caravan", "C210": "Cessna 210", "BE20": "King Air 200",
-    "B350": "King Air 350", "BE9L": "King Air 90", "BE40": "Beechjet 400",
-    "P28A": "Piper PA-28", "PA31": "Piper Navajo", "PA46": "Piper PA-46",
+    "B350": "King Air 350", "BE9L": "King Air 90", "BE30": "King Air 300",
+    "BE40": "Beechjet 400",
+    "AC68": "Aero Commander 680", "AC6L": "Turbo Commander 690",
+    "AC90": "Turbo Commander 690", "AC95": "Jetprop Commander 1000",
+    "P180": "Piaggio P.180 Avanti",
+    "P28A": "Piper PA-28", "PA31": "Piper Navajo", "PA34": "Piper Seneca",
+    "PA46": "Piper PA-46",
     "SR20": "Cirrus SR20", "SR22": "Cirrus SR22", "SF50": "Cirrus Vision Jet",
     "DA40": "Diamond DA40", "DA42": "Diamond DA42", "DA62": "Diamond DA62",
     "TBM7": "Daher TBM 700", "TBM8": "Daher TBM 850", "TBM9": "Daher TBM 900",
@@ -410,18 +415,32 @@ def format_origin(origin):
     return f"{place} ({iata})" if iata else place
 
 
+def ident_key(value):
+    return clean(value).upper().replace("-", "").replace(" ", "")
+
+
+def display_parts(callsign, type_plain, reg, operator):
+    """Keep the registration once when a private flight uses it as the callsign."""
+    callsign, reg = clean(callsign), clean(reg)
+    if callsign and reg and ident_key(callsign) == ident_key(reg):
+        return reg or callsign, type_plain, "", operator
+    return callsign, type_plain, reg, operator
+
+
 def landing_line(hhmm, callsign, origin, type_plain, reg, operator):
-    head = callsign
+    ident, type_plain, reg, operator = display_parts(callsign, type_plain, reg, operator)
+    head = ident
     if origin:
-        head = f"{callsign} from {origin}" if callsign else f"from {origin}"
+        head = f"{ident} from {origin}" if ident else f"from {origin}"
     details = ", ".join(x for x in (head, type_plain, reg, operator) if x)
     return f"{hhmm} BMA landing: {details}"
 
 
 def departure_line(hhmm, callsign, dest, type_plain, reg, operator):
-    head = callsign
+    ident, type_plain, reg, operator = display_parts(callsign, type_plain, reg, operator)
+    head = ident
     if dest:
-        head = f"{callsign} to {dest}" if callsign else f"to {dest}"
+        head = f"{ident} to {dest}" if ident else f"to {dest}"
     details = ", ".join(x for x in (head, type_plain, reg, operator) if x)
     return f"{hhmm} BMA departure: {details}"
 
