@@ -126,6 +126,34 @@ class DetectionTests(unittest.TestCase):
         self.assertNotIn("None", e["line"])
         self.assertEqual(w.fmt_time(T0).utcoffset().total_seconds(), 3600)
 
+    def test_ac90_and_missing_type_names(self):
+        self.assertEqual(w.TYPES["AC90"], "Turbo Commander 690")
+        for code, name in (
+            ("AC68", "Aero Commander 680"), ("AC6L", "Turbo Commander 690"),
+            ("AC95", "Jetprop Commander 1000"), ("BE30", "King Air 300"),
+            ("P180", "Piaggio P.180 Avanti"), ("PA34", "Piper Seneca"),
+            ("BE20", "King Air 200"), ("C525", "CitationJet"),
+            ("E55P", "Embraer Phenom 300"), ("GLF5", "Gulfstream V"),
+            ("P180", "Piaggio P.180 Avanti"), ("EC45", "Airbus H145 helicopter"),
+        ):
+            self.assertEqual(w.TYPES[code], name)
+        e = w.make_event("abc", {"callsign": "SEABC", "reg": "SE-ABC", "type": "AC90"}, T0)
+        self.assertEqual(e["type_plain"], "Turbo Commander 690")
+        self.assertIn("Turbo Commander 690", e["line"])
+        self.assertNotIn("AC90", e["line"])
+
+    def test_private_callsign_does_not_repeat_registration(self):
+        e = w.make_event("abc", {"callsign": "SEABC", "reg": "SE-ABC", "type": "AC90"}, T0)
+        self.assertTrue(e["line"].endswith("BMA landing: SE-ABC, Turbo Commander 690"))
+        self.assertEqual(e["line"].count("SE-ABC"), 1)
+        self.assertNotIn("SEABC", e["line"])
+        dep = w.make_departure("abc", {"callsign": "OYABC", "reg": "OY-ABC", "type": "CL35"}, T0)
+        self.assertTrue(dep["line"].endswith("BMA departure: OY-ABC, Challenger 350"))
+        self.assertEqual(dep["line"].count("OY-ABC"), 1)
+        named = w.make_event("abc", {"callsign": "BRX123", "reg": "SE-MKA", "type": "AT76"}, T0)
+        self.assertIn("BRX123", named["line"])
+        self.assertIn("SE-MKA", named["line"])
+
     def test_expiry_and_stale(self):
         d = w.Detector()
         d.update(ac(1, 400), T0)

@@ -12,7 +12,7 @@ This repository is public so the watcher can run continuously on free standard `
 2. Then is on the ground, or very low and slow (≤ 200 ft AGL and ≤ 50 kt), within 1.5 nm.
 3. Did not go around (a climb cancels the armed approach).
 
-Each ICAO type code is mapped to a plain name. The operator is derived from the callsign prefix. Barometric altitude is corrected with Bromma QNH from the ESSB METAR.
+Each ICAO type code is mapped to a plain name. The operator is derived from the callsign prefix. Barometric altitude is corrected with Bromma QNH from the ESSB METAR. When a private flight uses the registration as the callsign, the chat line shows that registration once.
 
 A Bromma departure is recorded when an aircraft that was on the ground or low and slow within 1.5 nm then climbs through 500 ft AGL and 80 kt within 3 nm.
 
